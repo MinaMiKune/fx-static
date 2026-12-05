@@ -259,6 +259,7 @@
       render(false);
       // 缓存本身是降级产物时，刷新后也要保留「不完整」提示，不能让警告悄悄消失
       if (cached.degraded) setBadge('数据不完整 · 部分币种为缓存值', false);
+      else if (!navigator.onLine) setBadge('离线 · 数据来自缓存', false);
     }
 
     var i = 0;
@@ -271,8 +272,9 @@
 
     function exhausted() {
       if (token !== state.ratesToken) return;
-      // 另一轮已成功落地（或本次会话曾成功）：不要用本轮失败覆盖数据与标识
-      if (state.fresh) return;
+      // 另一轮已成功落地（或本次会话曾成功）：不要用本轮失败覆盖数据与标识，
+      // 但必须清掉 online/定时轮预置的「正在获取汇率…」，否则 badge 会卡在加载态
+      if (state.fresh) { setBadge(successBadgeText(), false); return; }
       var fromCache = !!state.rates;
       var degraded = !!(state.rates && state.rates.degraded);
       var cacheText = degraded
@@ -570,6 +572,20 @@
     b.hidden = false;
     b.textContent = text;
     b.classList.toggle('warn', !!warn);
+  }
+
+  /** 离线文案：区分「完全没有汇率」与「沿用了缓存/降级旧值」。 */
+  function offlineBadgeText() {
+    if (!state.rates) return '离线 · 无法获取汇率';
+    return state.rates.degraded
+      ? '离线 · 数据来自缓存（部分币种为旧值）'
+      : '离线 · 数据来自缓存';
+  }
+
+  /** 已有成功数据时的标识：全量数据不显示标识，降级数据保留「不完整」提示。 */
+  function successBadgeText() {
+    if (!state.rates || !state.rates.degraded) return '';
+    return '数据不完整 · 部分币种为旧值';
   }
 
   /* ==================== 历史数据 ==================== */
@@ -1594,7 +1610,7 @@
     });
     window.addEventListener('offline', function () {
       state.fresh = false; // 已断网：现有数据不再是「当前价」，提醒判定停止
-      setBadge('离线 · 数据来自缓存', true);
+      setBadge(offlineBadgeText(), !state.rates || !!state.rates.degraded);
     });
   }
 
@@ -1610,7 +1626,7 @@
     initExtras();
     render(false);
 
-    if (!navigator.onLine) setBadge('离线 · 数据来自缓存', true);
+    if (!navigator.onLine) setBadge(offlineBadgeText(), true);
     loadRates();
 
     // 汇率按日更新，定时拉取用于驱动提醒检查

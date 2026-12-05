@@ -12,7 +12,7 @@
 
 ## 1. 本版定位与适用人群
 
-本版是一个**纯前端单页应用**：没有框架、没有打包步骤、没有 npm 依赖、没有数据库、没有自有服务器。所有逻辑都写在 `public/assets/app.js`（1625 行原生 JS）与 `public/assets/styles.css`（721 行）里，`public/index.html` 只有 174 行结构。
+本版是一个**纯前端单页应用**：没有框架、没有打包步骤、没有 npm 依赖、没有数据库、没有自有服务器。所有逻辑都写在 `public/assets/app.js`（1641 行原生 JS）与 `public/assets/styles.css`（721 行）里，`public/index.html` 只有 174 行结构。
 
 数据直接来自公开免费接口；可选的 Cloudflare Pages Functions 只是**上游代理**（加一层边缘缓存），不存任何数据。
 
@@ -213,7 +213,7 @@ fx-static/
 ├─ public/                      # 纯静态产物，直接托管这个目录
 │  ├─ index.html                # 174 行，页面骨架
 │  ├─ assets/
-│  │  ├─ app.js                 # 1625 行，全部逻辑（原生 JS IIFE）
+│  │  ├─ app.js                 # 1641 行，全部逻辑（原生 JS IIFE）
 │  │  └─ styles.css             # 721 行，含深浅色主题变量
 │  └─ _headers                  # Cloudflare Pages 安全响应头 + 资源缓存
 ├─ functions/api/               # Cloudflare Pages Functions（可选，仅代理）
