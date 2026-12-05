@@ -8,13 +8,15 @@
 <meta name="theme-color" content="#080b11">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234f8dff'/%3E%3Cpath d='M9 12h11l-3-3m3 3-3 3M23 20H12l3 3m-3-3 3-3' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
 <script>
-  // 主题预置，避免首屏闪烁
+  // 主题预置，避免首屏闪烁（同时同步浏览器栏颜色）
   (function () {
     try {
       var t = localStorage.getItem('fx:theme') || 'auto';
       var dark = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
       document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
       document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      var meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', dark ? '#080b11' : '#f3f5f9');
     } catch (e) { document.documentElement.setAttribute('data-theme', 'dark'); }
   })();
 </script>
@@ -146,7 +148,7 @@
         </div>
       </form>
 
-      <div id="alertList" class="alerts"></div>
+      <div id="alertList" class="alerts" aria-live="polite" aria-label="提醒列表"></div>
       <p class="panel-note muted">提醒依赖页面保持打开，每 5 分钟检查一次。</p>
     </section>
 
@@ -155,6 +157,14 @@
     </p>
   </main>
 </div>
+
+<noscript>
+  <div class="app">
+    <p class="card panel noscript-note">
+      本页需要 JavaScript 才能获取汇率并完成换算。请在浏览器设置中启用 JavaScript 后刷新页面。
+    </p>
+  </div>
+</noscript>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 

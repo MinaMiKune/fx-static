@@ -513,6 +513,12 @@
     el('chartSub').textContent = state.from + ' / ' + state.to
       + ' · 近 ' + state.range + ' 天';
 
+    // 图表无障碍描述随币种与区间变化
+    var cv = el('chart');
+    if (cv) {
+      cv.setAttribute('aria-label', state.from + '/' + state.to + ' 近 ' + state.range + ' 天汇率走势折线图');
+    }
+
     // 快捷金额高亮
     var chips = document.querySelectorAll('.chip');
     for (var i = 0; i < chips.length; i++) {
@@ -1336,6 +1342,14 @@
     document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', dark ? '#080b11' : '#f3f5f9');
+    // 按钮文案反映当前模式与将要切换到的模式
+    var btn = el('themeBtn');
+    if (btn) {
+      var next = dark ? '浅色' : '深色';
+      var text = '当前' + (dark ? '深色' : '浅色') + '主题，切换到' + next + '主题';
+      btn.setAttribute('aria-label', text);
+      btn.setAttribute('title', text);
+    }
     store(LS.theme, mode);
     if (state.hist) setTimeout(drawChart, 60);
   }
@@ -1391,10 +1405,14 @@
       b.className = 'tab' + (r.d === state.range ? ' active' : '');
       b.textContent = r.label;
       b.setAttribute('data-d', String(r.d));
+      b.setAttribute('role', 'tab');
+      b.setAttribute('aria-selected', r.d === state.range ? 'true' : 'false');
       b.addEventListener('click', function () {
         state.range = r.d;
         for (var i = 0; i < box.children.length; i++) {
-          box.children[i].classList.toggle('active', Number(box.children[i].getAttribute('data-d')) === r.d);
+          var on = Number(box.children[i].getAttribute('data-d')) === r.d;
+          box.children[i].classList.toggle('active', on);
+          box.children[i].setAttribute('aria-selected', on ? 'true' : 'false');
         }
         savePrefs();
         render(false);

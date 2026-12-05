@@ -407,8 +407,19 @@ body {
 }
 
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.amount-input:focus-visible,
 .amount-output:focus-visible { outline: none; }
+/* 金额输入框去掉外轮廓后仍需可见的焦点提示 */
+.amount-input:focus-visible {
+  outline: none;
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+/* 禁用 JS 时的提示（<noscript> 内的 .app 没有正常内容） */
+.noscript-note {
+  margin-top: 24px;
+  font-size: 13px;
+  line-height: 1.7;
+}
 
 /* ============ 收藏货币对 ============ */
 .rate-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
