@@ -274,8 +274,12 @@
       // 另一轮已成功落地（或本次会话曾成功）：不要用本轮失败覆盖数据与标识
       if (state.fresh) return;
       var fromCache = !!state.rates;
+      var degraded = !!(state.rates && state.rates.degraded);
+      var cacheText = degraded
+        ? '数据来自缓存（部分币种为旧值）'
+        : '数据来自缓存';
       setBadge(fromCache
-        ? (navigator.onLine ? '请求失败 · 数据来自缓存' : '离线 · 数据来自缓存')
+        ? (navigator.onLine ? '请求失败 · ' + cacheText : '离线 · ' + cacheText)
         : (navigator.onLine ? '汇率获取失败' : '离线 · 无法获取汇率'), true);
       if (!state.hist) loadHistory();
       checkAlerts();
@@ -299,8 +303,12 @@
         if (!res) throw new Error('bad payload');
         var R = normalize(res.base, res.rates);
         if (Object.keys(R).length < 20) throw new Error('too few rates');
-        // 已有更新鲜的数据落地时才丢弃本轮（旧轮的成功不应被白丢）
-        if (token !== state.ratesToken && state.fresh) return;
+        // 旧轮响应：已有新鲜数据时，只有当它比当前更全（例如缓慢返回的全量 166
+        // 胜过先落地的降级 30 条）才允许覆盖，否则丢弃
+        var stale = token !== state.ratesToken;
+        var moreComplete = state.rates && state.rates.degraded
+          && Object.keys(R).length > Object.keys(state.rates.R || {}).length;
+        if (stale && state.fresh && !moreComplete) return;
 
         if (src.id === 'edge') state.edgeOk = true;
 
