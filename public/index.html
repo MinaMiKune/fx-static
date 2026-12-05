@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -21,11 +21,20 @@
   })();
 </script>
 <link rel="stylesheet" href="./assets/styles.css">
+<noscript><style>.js-only{display:none !important}</style></noscript>
 </head>
 <body>
+<noscript>
+  <div class="app">
+    <p class="card panel noscript-note">
+      本页需要 JavaScript 才能获取汇率并完成换算。请在浏览器设置中启用 JavaScript 后刷新页面。
+    </p>
+  </div>
+</noscript>
+
 <div class="glow" aria-hidden="true"></div>
 
-<div class="app">
+<div class="app js-only">
   <header class="topbar">
     <div class="brand">
       <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
@@ -157,14 +166,6 @@
     </p>
   </main>
 </div>
-
-<noscript>
-  <div class="app">
-    <p class="card panel noscript-note">
-      本页需要 JavaScript 才能获取汇率并完成换算。请在浏览器设置中启用 JavaScript 后刷新页面。
-    </p>
-  </div>
-</noscript>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
