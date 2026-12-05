@@ -87,7 +87,7 @@
 | 多用户、并发、权限 | 没有用户概念。 |
 | 后台定时任务 | 没有 Cron / Worker，一切计算发生在浏览器。 |
 
-> 如果你需要「服务端持久化 + SSE 推送到已打开页面 + 163 币种完整日线 + 自托管」，请看[动态版](https://github.com/MinaMiKune/fx-dynamic)。但也要清楚：它需要一台服务器、Docker、Nginx 反代与 HTTPS、定期备份，而且**同样不支持关机/关页后的离线告警**（详见下文对比）。
+> 如果你需要「服务端持久化 + SSE 推送到已打开页面 + 163 币种实时牌价（近一年日线只覆盖约 30 种 ECB 货币，其余随本站运行逐日积累）+ 自托管」，请看[动态版](https://github.com/MinaMiKune/fx-dynamic)。但也要清楚：它需要一台服务器、Docker、Nginx 反代与 HTTPS、定期备份，而且**同样不支持关机/关页后的离线告警**（详见下文对比）。
 
 ---
 
@@ -130,7 +130,8 @@
 ### 选动态版
 
 - 要自托管，把自选与提醒持久化在**自己的服务器**上；
-- 需要统一的行情板、163 币种完整日线、SSE 秒级推送到已打开页面；
+- 需要统一的行情板与 163 币种实时牌价（约 30 种 ECB 货币有近一年日线，其余历史随本站运行逐日积累）；
+- 需要把自选/提醒存在服务端，并在命中时通过 SSE 推送到已打开的页面（推送发生在每轮采集之后，默认 15 分钟一次，不是秒级报价）；
 - 有服务器且愿意承担 Docker、Nginx/HTTPS、备份与单实例约束的运维成本。
 
 ### 什么情况**不要**选本版
@@ -170,6 +171,8 @@ npx wrangler pages deploy
 
 首次部署按提示创建项目，几分钟后拿到 `https://<项目名>.pages.dev`。
 
+> `wrangler.toml` 里的项目名是 `fx-converter`；若希望 pages.dev 子域与仓库名 `fx-static` 一致，部署前先改该字段。
+
 **方式 B — Git 集成**
 
 1. 把仓库推到 GitHub / GitLab；
@@ -194,6 +197,8 @@ npx wrangler pages dev
 此时没有 `/api/*` 同源代理，前端第一次请求失败后会自动跳过代理、直连公开 API，功能不受影响（只是少了边缘缓存）。
 
 > 注意：`public/_headers` 是 Cloudflare Pages 的响应头配置，GitHub Pages 不识别，属于无副作用的多余文件。
+>
+> 首次推送时若仓库尚未启用 Pages，Actions 会失败一次（configure-pages 报 "Get Pages site failed"）。完成上面第 2 步后，到 Actions 里对那次运行点 Re-run 即可变绿。
 
 ---
 
@@ -225,7 +230,7 @@ fx-static/
 - **安全**：
   - 所有外部数据渲染走 `textContent`，不拼 `innerHTML`，无注入面；
   - `public/_headers` 设置 `X-Content-Type-Options`、`Referrer-Policy`、`X-Frame-Options`、`Permissions-Policy` 等安全头；
-  - Functions 使用 `AbortSignal.timeout(8000)` 控制上游超时，并设置 `s-maxage` 边缘缓存，失败时返回结构化 JSON 错误。
+  - Functions 使用 `AbortSignal.timeout` 控制上游超时（rates 8s、history 12s），并设置 `s-maxage` 边缘缓存（rates 1800s、history 21600s），失败时返回结构化 JSON 错误。
 - **降级链**：同源 `/api/rates` → `open.er-api.com` → `api.frankfurter.dev`；任一环节失败自动落到下一个，全部失败则用 3 天内缓存。
 - **隐私**：除可选的边缘代理外，没有自有服务器；偏好仅存本机 `localStorage`，不上报任何统计。
 
