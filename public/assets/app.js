@@ -78,7 +78,7 @@
     from: 'USD',
     to: 'CNY',
     range: 30,
-    rates: null,     // { base, R, ts, date, source, degraded }
+    rates: null,     // { base, R, ts, fetchedAt, date, source, degraded, freshCodes }
     codes: COMMON.slice(),
     hist: null,      // [{date, v}]
     histToken: 0,
@@ -257,6 +257,8 @@
       state.fresh = false;
       applyCodes();
       render(false);
+      // 缓存本身是降级产物时，刷新后也要保留「不完整」提示，不能让警告悄悄消失
+      if (cached.degraded) setBadge('数据不完整 · 部分币种为缓存值', false);
     }
 
     var i = 0;
@@ -269,7 +271,8 @@
 
     function exhausted() {
       if (token !== state.ratesToken) return;
-      state.fresh = false; // 本轮没有拿到新数据：只用缓存/旧值展示，不参与提醒判定
+      // 另一轮已成功落地（或本次会话曾成功）：不要用本轮失败覆盖数据与标识
+      if (state.fresh) return;
       var fromCache = !!state.rates;
       setBadge(fromCache
         ? (navigator.onLine ? '请求失败 · 数据来自缓存' : '离线 · 数据来自缓存')
@@ -296,20 +299,35 @@
         if (!res) throw new Error('bad payload');
         var R = normalize(res.base, res.rates);
         if (Object.keys(R).length < 20) throw new Error('too few rates');
-        if (token !== state.ratesToken) return;
+        // 已有更新鲜的数据落地时才丢弃本轮（旧轮的成功不应被白丢）
+        if (token !== state.ratesToken && state.fresh) return;
 
         if (src.id === 'edge') state.edgeOk = true;
 
-        // 兜底源只覆盖部分币种：与已有汇率合并，保留旧值而不是整表覆盖
-        var prev = state.rates && state.rates.R ? state.rates.R : null;
+        var prev = state.rates && state.rates.R ? state.rates : null;
         var freshCount = Object.keys(R).length;
-        var merged = prev ? mergeRates(prev, R) : R;
         var partial = freshCount < MIN_DEGRADE_CODES;
+        var now = Date.now();
+        var merged, ts, date, freshCodes;
+
+        if (partial) {
+          // 兜底源只覆盖部分币种：与已有汇率合并，旧值保留但标记为非新鲜；
+          // 时间戳沿用「最近一次全量成功」，旧值不会被洗成刚更新。
+          merged = prev ? mergeRates(prev.R, R) : R;
+          ts = prev && prev.ts ? prev.ts : now;
+          date = prev && prev.date ? prev.date : (res.date || toDay(new Date()));
+          freshCodes = Object.keys(R);
+        } else {
+          // 全量源是权威源：整表替换，避免上游已下架的币种被旧值永久保留
+          merged = R;
+          ts = now;
+          date = res.date || toDay(new Date());
+          freshCodes = null; // null 表示整表新鲜
+        }
 
         state.rates = {
-          base: 'USD', R: merged, ts: Date.now(),
-          date: res.date || toDay(new Date()), source: src.id,
-          degraded: partial
+          base: 'USD', R: merged, ts: ts, fetchedAt: now,
+          date: date, source: src.id, degraded: partial, freshCodes: freshCodes
         };
         state.fresh = true;
         writeCache(state.rates);
@@ -347,10 +365,12 @@
       return {
         base: 'USD',
         R: R,
-        ts: ts,
+        ts: ts,          // 最近一次全量成功的时间（缓存整体 TTL 也按它计算）
+        fetchedAt: ts,   // 缓存没有单独的抓取时间
         date: typeof c.date === 'string' ? c.date : '',
         source: typeof c.source === 'string' ? c.source : 'cache',
-        degraded: !!c.degraded
+        degraded: !!c.degraded,
+        freshCodes: null // 缓存值一律视为非新鲜：不参与提醒判定
       };
     } catch (e) { return null; }
   }
@@ -1067,9 +1087,11 @@
       if (cell) cell.textContent = isFinite(v) ? smartFmt(v) : '—';
     }
 
-    el('multiSub').textContent = state.amount > 0
-      ? fmtAmount(state.amount) + ' ' + state.from + ' 可兑换'
-      : '输入金额后自动换算';
+    el('multiSub').textContent = !targets.length
+      ? '按当前金额同时换算'
+      : (state.amount > 0
+        ? fmtAmount(state.amount) + ' ' + state.from + ' 可兑换'
+        : '输入金额后自动换算');
   }
 
   function initTargetAdd() {
@@ -1126,6 +1148,17 @@
   }
 
   /* ---- 汇率提醒 ---- */
+  /**
+   * 该币种本轮是否拿到了新汇率。
+   * 降级轮次里只有本轮实际返回的币种算新鲜，其余（来自缓存的旧值）不参与判定。
+   */
+  function isFreshCode(c) {
+    if (!state.fresh) return false; // 本轮没拿到新数据：全部视为缓存值
+    var fc = state.rates ? state.rates.freshCodes : null;
+    if (!fc) return true; // null 表示整表新鲜
+    return fc.indexOf(c) > -1;
+  }
+
   function fillAlertSelects() {
     var codes = state.codes.length ? state.codes : COMMON;
     [el('alertFrom'), el('alertTo')].forEach(function (sel) {
@@ -1159,7 +1192,11 @@
     var sig = extras.alerts.map(function (a) {
       return a.id + (a.triggered ? '!' + (a.hitValue || '') : '');
     }).join(',');
-    var rk = state.rates ? state.rates.ts + ':' + (state.rates.degraded ? 'd' : '') : '0';
+    var r = state.rates;
+    var rk = r
+      ? (r.fetchedAt || r.ts) + ':' + (r.degraded ? 'd' : '') + ':'
+        + (r.freshCodes ? r.freshCodes.length : 'all')
+      : '0';
     return sig + '|' + rk;
   }
 
@@ -1205,7 +1242,9 @@
         meta.textContent = '已触发' + (a.hitValue ? ' · 触发值 ' + smartFmt(a.hitValue) : '');
       } else {
         var now = convert(1, a.from, a.to);
-        meta.textContent = '当前 ' + (isFinite(now) ? smartFmt(now) : '—') + ' · 监控中';
+        var cachedOnly = !isFreshCode(a.from) || !isFreshCode(a.to);
+        meta.textContent = '当前 ' + (isFinite(now) ? smartFmt(now) : '—')
+          + (cachedOnly ? ' · 缓存值（不参与判定）' : ' · 监控中');
       }
 
       body.appendChild(cond);
@@ -1281,8 +1320,8 @@
   }
 
   /**
-   * 提醒判定。只用本次成功请求拿到的汇率判定：
-   * 缓存（最长 3 天）只用于展示，不能当作「当前价」触发升破/跌破通知。
+   * 提醒判定。只用本轮请求真正拿到的汇率判定：
+   * 缓存（最长 3 天）与降级轮次里沿用的旧值只展示，不能当作「当前价」触发通知。
    */
   function checkAlerts() {
     if (!state.rates || !state.fresh || !extras.alerts.length) return;
@@ -1290,6 +1329,7 @@
 
     extras.alerts.forEach(function (a) {
       if (a.triggered) return;
+      if (!isFreshCode(a.from) || !isFreshCode(a.to)) return; // 含非新鲜币种：跳过，不改状态
       var r = convert(1, a.from, a.to);
       if (!isFinite(r) || r <= 0) return;
 
@@ -1545,7 +1585,8 @@
       loadRates();
     });
     window.addEventListener('offline', function () {
-      setBadge('离线 · 使用缓存', true);
+      state.fresh = false; // 已断网：现有数据不再是「当前价」，提醒判定停止
+      setBadge('离线 · 数据来自缓存', true);
     });
   }
 
@@ -1561,7 +1602,7 @@
     initExtras();
     render(false);
 
-    if (!navigator.onLine) setBadge('离线 · 使用缓存', true);
+    if (!navigator.onLine) setBadge('离线 · 数据来自缓存', true);
     loadRates();
 
     // 汇率按日更新，定时拉取用于驱动提醒检查
