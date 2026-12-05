@@ -78,11 +78,14 @@
     from: 'USD',
     to: 'CNY',
     range: 30,
-    rates: null,     // { base, R, ts, date, source }
+    rates: null,     // { base, R, ts, date, source, degraded }
     codes: COMMON.slice(),
     hist: null,      // [{date, v}]
     histToken: 0,
     edgeOk: null,    // null 未探测 / false 不可用
+    edgeFailAt: 0,   // 同源代理最近一次失败时间
+    ratesToken: 0,   // 汇率请求序号，防止旧响应覆盖新响应
+    fresh: false,    // 当前 state.rates 是否来自本次成功请求（而非缓存/降级）
     codesKey: ''
   };
 
@@ -130,9 +133,22 @@
     return fmtNum(v, d);
   }
 
+  /**
+   * 严格解析金额：只接受「可选负号 + 数字 + 至多一个小数点」，其余一律视为 0。
+   * 不做「删掉非法字符再解析」的静默改写（避免 "1e3" 被悄悄变成 "13"）。
+   */
   function parseAmount(s) {
-    var v = parseFloat(String(s).replace(/,/g, '').replace(/[^\d.\-]/g, ''));
+    var t = String(s === null || s === undefined ? '' : s).replace(/,/g, '').trim();
+    if (!/^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(t)) return 0;
+    var v = parseFloat(t);
     return isFinite(v) ? v : 0;
+  }
+
+  /** 金额展示：保留小数、最多 6 位，带千分位。 */
+  function fmtAmount(n) {
+    try {
+      return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 }).format(n);
+    } catch (e) { return String(n); }
   }
 
   function currName(c) {
@@ -199,49 +215,121 @@
     return R;
   }
 
+  /**
+   * 校验并净化汇率表（缓存可能被外部写坏）：只保留 3 位代码 + 正的有限数值。
+   * 无有效数据时返回 null。
+   */
+  function sanitizeRates(R) {
+    if (!R || typeof R !== 'object') return null;
+    var keys = Object.keys(R), out = {}, n = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var c = String(keys[i]).toUpperCase();
+      if (!/^[A-Z]{3}$/.test(c)) continue;
+      var v = Number(R[keys[i]]);
+      if (isFinite(v) && v > 0) { out[c] = v; n++; }
+    }
+    if (!n) return null;
+    if (!out.USD) out.USD = 1;
+    return out;
+  }
+
+  /** 以旧表为底、新表覆盖同币种：兜底源只有 30 种时不会把全量列表打回 30 种。 */
+  function mergeRates(prev, next) {
+    var out = {}, k;
+    for (k in prev) {
+      if (Object.prototype.hasOwnProperty.call(prev, k)) out[k] = prev[k];
+    }
+    for (k in next) {
+      if (Object.prototype.hasOwnProperty.call(next, k)) out[k] = next[k];
+    }
+    return out;
+  }
+
+  var MIN_DEGRADE_CODES = 60; // 少于该数量视为「非全量源」（Frankfurter 仅 30 种）
+
   function loadRates(opts) {
     opts = opts || {};
+    var token = ++state.ratesToken;
 
     var cached = readCache();
     if (cached) {
       state.rates = cached;
+      state.fresh = false;
       applyCodes();
       render(false);
     }
 
     var i = 0;
-    function next() {
-      var sources = RATE_SOURCES.filter(function (s) {
-        return !(s.id === 'edge' && state.edgeOk === false);
-      });
 
-      if (i >= sources.length) {
-        setBadge(state.rates ? '离线 · 数据来自缓存' : '汇率获取失败', true);
-        if (!state.hist) loadHistory();
-        checkAlerts();
+    // 同源代理失败后 5 分钟内不再尝试，之后自动重试（避免一次网络抖动导致本次会话永久直连）
+    function edgeUsable() {
+      if (state.edgeOk !== false) return true;
+      return Date.now() - (state.edgeFailAt || 0) > 5 * 60 * 1000;
+    }
+
+    function exhausted() {
+      if (token !== state.ratesToken) return;
+      state.fresh = false; // 本轮没有拿到新数据：只用缓存/旧值展示，不参与提醒判定
+      var fromCache = !!state.rates;
+      setBadge(fromCache
+        ? (navigator.onLine ? '请求失败 · 数据来自缓存' : '离线 · 数据来自缓存')
+        : (navigator.onLine ? '汇率获取失败' : '离线 · 无法获取汇率'), true);
+      if (!state.hist) loadHistory();
+      checkAlerts();
+    }
+
+    // 注意：这里用「按 RATE_SOURCES 下标递增 + 跳过不可用源」，
+    // 不能在回调里重新 filter 后再取 sources[i]，否则跳过 edge 会让 er-api 被漏掉。
+    function next() {
+      while (i < RATE_SOURCES.length) {
+        var candidate = RATE_SOURCES[i++];
+        if (candidate.id === 'edge' && !edgeUsable()) continue;
+        trySource(candidate);
         return;
       }
+      exhausted();
+    }
 
-      var src = sources[i++];
+    function trySource(src) {
       fetchJSON(src.url(), 9000).then(function (j) {
         var res = src.parse(j);
         if (!res) throw new Error('bad payload');
         var R = normalize(res.base, res.rates);
         if (Object.keys(R).length < 20) throw new Error('too few rates');
+        if (token !== state.ratesToken) return;
 
         if (src.id === 'edge') state.edgeOk = true;
+
+        // 兜底源只覆盖部分币种：与已有汇率合并，保留旧值而不是整表覆盖
+        var prev = state.rates && state.rates.R ? state.rates.R : null;
+        var freshCount = Object.keys(R).length;
+        var merged = prev ? mergeRates(prev, R) : R;
+        var partial = freshCount < MIN_DEGRADE_CODES;
+
         state.rates = {
-          base: 'USD', R: R, ts: Date.now(),
-          date: res.date || toDay(new Date()), source: src.id
+          base: 'USD', R: merged, ts: Date.now(),
+          date: res.date || toDay(new Date()), source: src.id,
+          degraded: partial
         };
+        state.fresh = true;
         writeCache(state.rates);
         applyCodes();
         render(false);
-        setBadge('');
+        if (partial) {
+          setBadge(Object.keys(merged).length > freshCount
+            ? '数据不完整 · 本轮仅更新 ' + freshCount + ' 种币种'
+            : '数据不完整 · 仅 ' + freshCount + ' 种币种', false);
+        } else {
+          setBadge('');
+        }
         if (!opts.skipHistory) loadHistory();
         checkAlerts();
       }).catch(function () {
-        if (src.id === 'edge') state.edgeOk = false;
+        if (src.id === 'edge') {
+          state.edgeOk = false;
+          state.edgeFailAt = Date.now();
+        }
+        if (token !== state.ratesToken) return;
         next();
       });
     }
@@ -251,9 +339,19 @@
   function readCache() {
     try {
       var c = JSON.parse(store(LS.cache) || 'null');
-      if (!c || !c.R || !c.ts) return null;
-      if (Date.now() - c.ts > 3 * 864e5) return null;
-      return c;
+      if (!c || typeof c !== 'object' || !c.ts) return null;
+      var ts = Number(c.ts);
+      if (!isFinite(ts) || Date.now() - ts > 3 * 864e5) return null;
+      var R = sanitizeRates(c.R);
+      if (!R || Object.keys(R).length < 2) return null;
+      return {
+        base: 'USD',
+        R: R,
+        ts: ts,
+        date: typeof c.date === 'string' ? c.date : '',
+        source: typeof c.source === 'string' ? c.source : 'cache',
+        degraded: !!c.degraded
+      };
     } catch (e) { return null; }
   }
 
@@ -289,9 +387,32 @@
       buildSelect(el('from'), state.from);
       buildSelect(el('to'), state.to);
     } else {
-      el('from').value = state.from;
-      el('to').value = state.to;
+      syncSelects();
     }
+  }
+
+  /** 下拉框没有该币种时补一个 option，避免 select.value 落空（降级/离线只剩 30 种时常见）。 */
+  function ensureOption(sel, code) {
+    if (!sel || !code) return;
+    var opts = sel.options;
+    for (var i = 0; i < opts.length; i++) {
+      if (opts[i].value === code) return;
+    }
+    var o = document.createElement('option');
+    o.value = code;
+    o.textContent = label(code);
+    sel.appendChild(o);
+  }
+
+  function selectCode(sel, code) {
+    if (!sel || !code) return;
+    ensureOption(sel, code);
+    sel.value = code;
+  }
+
+  function syncSelects() {
+    selectCode(el('from'), state.from);
+    selectCode(el('to'), state.to);
   }
 
   function buildSelect(sel, value) {
@@ -325,8 +446,15 @@
 
   function setCurrency(which, code) {
     if (!code) return;
-    if (which === 'from') state.from = code;
-    else state.to = code;
+    if (which === 'from') {
+      if (code === state.to) state.to = state.from; // 同币种对：自动互换
+      state.from = code;
+    } else {
+      if (code === state.from) state.from = state.to;
+      state.to = code;
+    }
+    if (state.from === state.to) return; // 兜底：绝不保留同币种对
+    syncSelects();
     savePrefs();
     render(false);
     loadHistory();
@@ -395,6 +523,7 @@
     renderStar();
     renderFavs();
     renderMulti();
+    renderAlerts();  // 汇率刷新后同步「当前 X · 监控中」，不重复发通知
   }
 
   function setBadge(text, warn) {
@@ -412,7 +541,8 @@
   /* ==================== 历史数据 ==================== */
   function loadHistory() {
     var from = state.from, to = state.to;
-    var key = from + '>' + to + ':' + state.range;
+    // 按天分桶：长会话跨天后自动重新拉取，不会一直显示前一天的缓存
+    var key = from + '>' + to + ':' + state.range + ':' + toDay(new Date());
 
     el('chartStat').hidden = true;
 
@@ -606,8 +736,12 @@
     ctx.textBaseline = 'top';
     ctx.fillStyle = cText;
     var ticks = w < 420 ? 3 : 4;
+    if (ticks > pts.length) ticks = pts.length;  // 点数不足时收敛，避免重复刻度
+    var lastTick = -1;
     for (var t = 0; t < ticks; t++) {
       var idx = Math.round((pts.length - 1) * t / (ticks - 1));
+      if (idx === lastTick) continue;
+      lastTick = idx;
       var tx = Math.min(Math.max(X(idx), pad.l + 16), w - pad.r - 16);
       ctx.fillText(shortDate(pts[idx].date), tx, h - pad.b + 7);
     }
@@ -719,18 +853,48 @@
   }
 
   function loadExtras() {
+    var hasTargets = false; // 区分「从未设置」与「用户主动清空」
     try {
       var v = JSON.parse(store(EX) || 'null');
       if (v && typeof v === 'object') {
-        extras.favs = Array.isArray(v.favs) ? v.favs.filter(validPair).slice(0, 12) : [];
-        extras.targets = Array.isArray(v.targets) ? v.targets.filter(isCode).slice(0, 20) : [];
-        extras.alerts = Array.isArray(v.alerts) ? v.alerts.filter(validAlert).slice(0, 20) : [];
+        if (Array.isArray(v.favs)) extras.favs = dedupePairs(v.favs.filter(validPair)).slice(0, 12);
+        if (Array.isArray(v.targets)) {
+          hasTargets = true;
+          extras.targets = dedupeCodes(v.targets.filter(isCode)).slice(0, 20);
+        }
+        if (Array.isArray(v.alerts)) extras.alerts = dedupeAlerts(v.alerts.filter(validAlert)).slice(0, 20);
       }
     } catch (e) { /* noop */ }
 
-    if (!extras.targets.length) {
+    if (!hasTargets) {
       extras.targets = DEFAULT_TARGETS.filter(function (c) { return c !== state.from; });
     }
+  }
+
+  function dedupeCodes(list) {
+    var seen = {}, out = [];
+    list.forEach(function (c) {
+      if (!seen[c]) { seen[c] = 1; out.push(c); }
+    });
+    return out;
+  }
+
+  function dedupePairs(list) {
+    var seen = {}, out = [];
+    list.forEach(function (p) {
+      var k = p.from + '>' + p.to;
+      if (!seen[k]) { seen[k] = 1; out.push(p); }
+    });
+    return out;
+  }
+
+  function dedupeAlerts(list) {
+    var seen = {}, out = [];
+    list.forEach(function (a) {
+      var k = a.id || (a.from + '>' + a.to + '>' + a.dir + '>' + a.value);
+      if (!seen[k]) { seen[k] = 1; out.push(a); }
+    });
+    return out;
   }
 
   function saveExtras() {
@@ -754,6 +918,10 @@
   }
 
   function toggleFav() {
+    if (!validPair({ from: state.from, to: state.to })) {
+      toast('请选择两个不同的币种');
+      return;
+    }
     if (isFav(state.from, state.to)) {
       extras.favs = extras.favs.filter(function (p) {
         return !(p.from === state.from && p.to === state.to);
@@ -800,8 +968,7 @@
       apply.addEventListener('click', function () {
         state.from = p.from;
         state.to = p.to;
-        el('from').value = p.from;
-        el('to').value = p.to;
+        syncSelects(); // 该币种可能不在当前列表（降级/离线），需补齐 option
         savePrefs();
         render(true);
         loadHistory();
@@ -832,8 +999,9 @@
     var box = el('multiList');
     if (!box) return;
 
+    // 不再按「当前是否有汇率」过滤：离线/降级时保留已配置的币种，值显示 —
     var targets = extras.targets.filter(function (c) {
-      return c !== state.from && rateOf(c) > 0;
+      return c !== state.from;
     });
     var sig = targets.join(',');
 
@@ -844,7 +1012,7 @@
       if (!targets.length) {
         var empty = document.createElement('div');
         empty.className = 'empty';
-        empty.textContent = '还没有添加币种';
+        empty.textContent = extras.targets.length ? '暂无可用币种' : '还没有添加币种';
         box.appendChild(empty);
       }
 
@@ -894,7 +1062,7 @@
     }
 
     el('multiSub').textContent = state.amount > 0
-      ? fmtNum(state.amount, 0) + ' ' + state.from + ' 可兑换'
+      ? fmtAmount(state.amount) + ' ' + state.from + ' 可兑换'
       : '输入金额后自动换算';
   }
 
@@ -902,9 +1070,11 @@
     var picker = el('targetPicker');
     var sel = el('targetSelect');
     if (!picker || !sel) return;
+    var blurTimer = null;
 
     el('addTarget').addEventListener('click', function () {
       if (!picker.hidden) { picker.hidden = true; return; }
+      if (extras.targets.length >= 20) { toast('多币种最多 20 组'); return; }
 
       var used = {};
       extras.targets.forEach(function (c) { used[c] = 1; });
@@ -925,6 +1095,7 @@
         sel.appendChild(o);
       });
 
+      clearTimeout(blurTimer); // 取消上一次失焦的延时关闭，避免刚打开就被关掉
       picker.hidden = false;
       sel.focus();
     });
@@ -933,6 +1104,7 @@
       var v = sel.value;
       picker.hidden = true;
       if (!v) return;
+      if (extras.targets.length >= 20) { toast('多币种最多 20 组'); sel.value = ''; return; }
       if (extras.targets.indexOf(v) === -1) {
         extras.targets.push(v);
         saveExtras();
@@ -942,7 +1114,8 @@
     });
 
     sel.addEventListener('blur', function () {
-      setTimeout(function () { if (!sel.value) picker.hidden = true; }, 130);
+      clearTimeout(blurTimer);
+      blurTimer = setTimeout(function () { if (!sel.value) picker.hidden = true; }, 130);
     });
   }
 
@@ -958,8 +1131,9 @@
         sel.appendChild(o);
       });
     });
-    el('alertFrom').value = state.from;
-    el('alertTo').value = state.to;
+    // 当前货币对可能不在 codes 内（降级/离线），补齐 option 避免选不中
+    selectCode(el('alertFrom'), state.from);
+    selectCode(el('alertTo'), state.to);
   }
 
   function syncAlertLabels() {
@@ -975,9 +1149,23 @@
     } catch (e) { /* noop */ }
   }
 
-  function renderAlerts() {
+  function alertsSig() {
+    var sig = extras.alerts.map(function (a) {
+      return a.id + (a.triggered ? '!' + (a.hitValue || '') : '');
+    }).join(',');
+    var rk = state.rates ? state.rates.ts + ':' + (state.rates.degraded ? 'd' : '') : '0';
+    return sig + '|' + rk;
+  }
+
+  function renderAlerts(force) {
     var box = el('alertList');
     if (!box) return;
+
+    // 汇率/列表未变化时不重建 DOM（每次 render 都会调用到这里）
+    var sig = alertsSig();
+    if (!force && box.getAttribute('data-sig') === sig) return;
+    box.setAttribute('data-sig', sig);
+
     box.textContent = '';
 
     if (!extras.alerts.length) {
@@ -1026,7 +1214,7 @@
       x.addEventListener('click', function () {
         extras.alerts = extras.alerts.filter(function (q) { return q !== a; });
         saveExtras();
-        renderAlerts();
+        renderAlerts(true);
       });
 
       row.appendChild(body);
@@ -1061,7 +1249,7 @@
       e.preventDefault();
       var from = el('alertFrom').value;
       var to = el('alertTo').value;
-      var val = parseFloat(String(el('alertValue').value).replace(/[^\d.]/g, ''));
+      var val = parseAmount(el('alertValue').value);
 
       if (!isCode(from) || !isCode(to)) { toast('请选择货币对'); return; }
       if (from === to) { toast('源货币与目标货币不能相同'); return; }
@@ -1079,15 +1267,19 @@
       });
       saveExtras();
       form.hidden = true;
-      renderAlerts();
+      renderAlerts(true);
       requestNotifyPermission();
       toast('提醒已创建');
       checkAlerts();
     });
   }
 
+  /**
+   * 提醒判定。只用本次成功请求拿到的汇率判定：
+   * 缓存（最长 3 天）只用于展示，不能当作「当前价」触发升破/跌破通知。
+   */
   function checkAlerts() {
-    if (!state.rates || !extras.alerts.length) return;
+    if (!state.rates || !state.fresh || !extras.alerts.length) return;
     var changed = false;
 
     extras.alerts.forEach(function (a) {
@@ -1107,7 +1299,7 @@
 
     if (changed) {
       saveExtras();
-      renderAlerts();
+      renderAlerts(true);
     }
   }
 
@@ -1129,7 +1321,7 @@
     renderStar();
     renderFavs(true);
     renderMulti();
-    renderAlerts();
+    renderAlerts(true);
   }
 
   /* ==================== 主题 ==================== */
@@ -1166,6 +1358,10 @@
       if (typeof p.amount === 'number' && isFinite(p.amount) && p.amount >= 0) state.amount = p.amount;
       if ([7, 30, 90, 365].indexOf(p.range) > -1) state.range = p.range;
     } catch (e) { /* noop */ }
+    // 历史/外部写入可能留下同币种对，纠正成可用的默认对
+    if (state.from === state.to) {
+      state.to = state.from === 'CNY' ? 'EUR' : 'CNY';
+    }
   }
 
   /* ==================== UI ==================== */
@@ -1213,11 +1409,15 @@
     amount.value = String(state.amount);
 
     amount.addEventListener('input', function () {
-      var raw = amount.value.replace(/[^\d.]/g, '');
-      var parts = raw.split('.');
-      if (parts.length > 2) raw = parts[0] + '.' + parts.slice(1).join('');
-      if (raw !== amount.value) amount.value = raw;
-      state.amount = parseAmount(raw);
+      var raw = amount.value;
+      var cleaned = raw.replace(/[,\s]/g, '');
+      // 只接受「数字 + 至多一个小数点」；非法编辑直接回退，避免 "1e3" 变成 13
+      if (!/^\d*\.?\d*$/.test(cleaned)) {
+        amount.value = String(state.amount);
+        return;
+      }
+      if (cleaned !== raw) amount.value = cleaned;
+      state.amount = parseAmount(cleaned);
       savePrefs();
       render(false);
     });
@@ -1242,8 +1442,7 @@
       var a = state.from;
       state.from = state.to;
       state.to = a;
-      el('from').value = state.from;
-      el('to').value = state.to;
+      syncSelects();
       var btn = el('swap');
       btn.classList.add('spin');
       setTimeout(function () { btn.classList.remove('spin'); }, 380);
@@ -1285,11 +1484,17 @@
       if (i !== -1) { hoverIdx = i; drawChart(); }
     }, { passive: true });
 
-    // 快捷键 S 交换
+    // 快捷键 S 交换（不拦截 Ctrl/Cmd/Alt 组合，避免抢浏览器的「保存网页」；跳过输入法组合状态）
     document.addEventListener('keydown', function (e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.isComposing || e.keyCode === 229) return;
       var tag = (e.target.tagName || '').toLowerCase();
       if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
-      if (e.key === 's' || e.key === 'S') el('swap').click();
+      if (e.target.isContentEditable) return;
+      if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        el('swap').click();
+      }
     });
 
     // 尺寸变化重绘
@@ -1315,7 +1520,10 @@
     else if (mq.addListener) mq.addListener(onScheme);
 
     window.addEventListener('online', function () {
-      setBadge('');
+      // 网络恢复：清掉「离线」记忆，重新探测同源代理，badge 交给本次请求结果决定
+      state.edgeOk = null;
+      state.edgeFailAt = 0;
+      setBadge('正在获取汇率…', false);
       loadRates();
     });
     window.addEventListener('offline', function () {
